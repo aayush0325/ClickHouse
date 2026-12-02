@@ -2,7 +2,6 @@
 #include <Analyzer/ConstantNode.h>
 #include <Analyzer/IQueryTreeNode.h>
 
-#include <optional>
 #include <typeinfo>
 #include <unordered_map>
 
@@ -130,33 +129,6 @@ private:
     bool is_identity = true;
 };
 
-using NodesSet = UnorderedSetWithMemoryTracking<const IQueryTreeNode *>;
-
-/// The nodes of the tree: the root and everything that is reachable from it through the children.
-/// A column source is not a child of a column, so it is in the set only if it is a part of the tree.
-NodesSet collectTreeNodes(const IQueryTreeNode * root)
-{
-    NodesSet nodes;
-    VectorWithMemoryTracking<const IQueryTreeNode *> nodes_to_process = {root};
-
-    while (!nodes_to_process.empty())
-    {
-        const auto * node = nodes_to_process.back();
-        nodes_to_process.pop_back();
-
-        if (!nodes.emplace(node).second)
-            continue;
-
-        for (const auto & child : node->getChildren())
-        {
-            if (child)
-                nodes_to_process.push_back(child.get());
-        }
-    }
-
-    return nodes;
-}
-
 }
 
 bool IQueryTreeNode::isEqual(const IQueryTreeNode & rhs, CompareOptions compare_options) const
@@ -189,13 +161,15 @@ bool IQueryTreeNode::isEqualWithColumnSources(
       */
     VectorWithMemoryTracking<const IQueryTreeNode *> shared_nodes;
 
-    /** For the comparison of column sources by identity: the nodes of each of the two trees.
-      * Two different column sources can be paired only if each of them is inside of its tree:
+    /** For the comparison of column sources by identity: the pairs of different column sources.
+      * Two different column sources can be paired only if each of them is inside of its tree, at the same position:
       * a lambda, or a table expression of a subquery that is used as an expression.
-      * The sets are collected only when such a pair is found, it is not so in the usual case.
+      * The traversal does not go from a column to its column source in this mode, so every compared pair of nodes
+      * is the roots or a pair of children at the same position. A column source that is inside of the tree is
+      * compared this way, and it is enough to check after the traversal that the pair was compared.
+      * No pair is found in the usual case, when the compared expressions refer to the same table expressions.
       */
-    std::optional<NodesSet> lhs_tree_nodes;
-    std::optional<NodesSet> rhs_tree_nodes;
+    VectorWithMemoryTracking<NodePair> different_column_sources;
 
     nodes_to_process.emplace_back(this, &rhs);
 
@@ -280,20 +254,20 @@ bool IQueryTreeNode::isEqualWithColumnSources(
                     if (lhs_weak_source.owner_before(rhs_weak_source) || rhs_weak_source.owner_before(lhs_weak_source))
                         return false;
                 }
-                else if (lhs_source != rhs_source)
+                else
                 {
-                    if (!lhs_tree_nodes)
-                    {
-                        lhs_tree_nodes = collectTreeNodes(this);
-                        rhs_tree_nodes = collectTreeNodes(&rhs);
-                    }
+                    auto add_result = column_sources.add(lhs_source.get(), rhs_source.get());
 
-                    if (!lhs_tree_nodes->contains(lhs_source.get()) || !rhs_tree_nodes->contains(rhs_source.get()))
+                    if (add_result == ColumnSourcesBijection::AddResult::Conflict)
                         return false;
+
+                    /// The content of the column sources is not compared here. The same column source is equal to itself,
+                    /// and different column sources are equal only if they are compared as parts of the trees.
+                    if (add_result == ColumnSourcesBijection::AddResult::Added && lhs_source != rhs_source)
+                        different_column_sources.emplace_back(lhs_source.get(), rhs_source.get());
                 }
             }
-
-            if (lhs_source && rhs_source)
+            else if (lhs_source && rhs_source)
             {
                 auto add_result = column_sources.add(lhs_source.get(), rhs_source.get());
 
@@ -307,6 +281,13 @@ bool IQueryTreeNode::isEqualWithColumnSources(
         }
 
         equals_pairs.emplace(lhs_node_to_compare, rhs_node_to_compare);
+    }
+
+    for (const auto & column_sources_pair : different_column_sources)
+    {
+        /// One of the column sources is outside of its tree, or they are at different positions.
+        if (!equals_pairs.contains(column_sources_pair))
+            return false;
     }
 
     if (column_sources.isIdentity() || shared_nodes.empty())
@@ -336,7 +317,10 @@ bool IQueryTreeNode::isEqualWithColumnSources(
                 if (column_sources.add(source.get(), source.get()) == ColumnSourcesBijection::AddResult::Conflict)
                     return false;
 
-                shared_nodes.push_back(source.get());
+                /// With the comparison by identity, a column source that is outside of the trees has nothing to check inside,
+                /// and the one that is inside of a shared node is visited as its child.
+                if (column_sources_comparison == ColumnSourcesComparison::ByContent)
+                    shared_nodes.push_back(source.get());
             }
         }
     }

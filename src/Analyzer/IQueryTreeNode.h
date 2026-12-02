@@ -146,7 +146,10 @@ public:
       * `isEqualLocal` compares the column sources by identity: two columns are equal only if they refer
       * to the same table expression node. The exception is a column source that is inside of the compared trees
       * (a lambda, or a table expression of a subquery that is used as an expression). Such column sources
-      * are different nodes in the two trees, and they are compared the same way as in `isEqual`.
+      * are different nodes in the two trees, and they are equal if they are at the same position of the trees.
+      *
+      * The comparison does not go from a column to its column source, so the cost does not depend on the size
+      * of the table expressions that the columns are from.
       */
     [[nodiscard]] bool isEqualLocal(const IQueryTreeNode & rhs, CompareOptions compare_options = { .compare_aliases = true, .ignore_cte = false }) const;
 
